@@ -1,5 +1,6 @@
 """Posted-ledger reports. Decimal amounts; no inferred cash-flow classifications."""
 
+from app.core.operation_time import business_today
 from datetime import date
 from decimal import Decimal
 
@@ -205,7 +206,7 @@ async def general_ledger(db, tenant_id, account_id=None, from_date=None, to_date
 
 async def financial_statements(db, tenant_id, from_date=None, to_date=None):
     validate_dates(from_date, to_date)
-    to_date = to_date or date.today()
+    to_date = to_date or business_today()
     closing = await account_totals(db, tenant_id, to_date=to_date)
     activity = await account_totals(db, tenant_id, from_date, to_date)
 

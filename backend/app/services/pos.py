@@ -1,3 +1,4 @@
+from app.core.operation_time import business_now, business_today
 import uuid
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -262,7 +263,7 @@ async def open_cash_session(db: AsyncSession, tenant_id: uuid.UUID, branch_id: u
                             session_id: uuid.UUID | None = None,
                             session_number: str | None = None,
                             till_device_code: str | None = None):
-    now = datetime.now(timezone.utc)
+    now = business_now()
     period_start = _work_period(work_period_started_at, "work period opening") or now
     period_end = _work_period(work_period_ends_at, "work period closing")
     if period_start > now:
@@ -338,7 +339,7 @@ async def close_cash_session(db: AsyncSession, tenant_id: uuid.UUID, session_id:
     expected = totals["expected_cash"]
     session.expected_cash = expected
     session.closing_cash = closing_cash
-    session.closed_at = datetime.now(timezone.utc)
+    session.closed_at = business_now()
     session.closing_notes = notes
     session.status = "closed"
     session.closure_reason = "manual"
@@ -369,15 +370,29 @@ async def close_cash_session(db: AsyncSession, tenant_id: uuid.UUID, session_id:
 
 
 async def close_due_cash_sessions(db: AsyncSession, now: datetime | None = None,
-                                  tenant_id: uuid.UUID | None = None) -> int:
+                                  tenant_id: uuid.UUID | None = None,
+                                  branch_ids: list[str] | None = None) -> int:
     """Close scheduled sessions without fabricating a physical cash count."""
-    closed_at = now or datetime.now(timezone.utc)
+    closed_at = now or business_now()
+    from app.core.config import settings
+    from app.services.edge_operations import configure_system_capture
+    await configure_system_capture(db, "cash_sessions.close_due")
     statement = select(CashSession).where(
         CashSession.status == "open", CashSession.work_period_ends_at.is_not(None),
         CashSession.work_period_ends_at <= closed_at,
     )
     if tenant_id:
         statement = statement.where(CashSession.tenant_id == tenant_id)
+    if branch_ids is None and db.info.get("edge_replay"):
+        branch_ids = db.info["edge_replay"].get("branches")
+    if branch_ids is not None:
+        statement = statement.where(CashSession.branch_id.in_([uuid.UUID(value) for value in branch_ids]))
+    elif not settings.edge_mode and not db.info.get("edge_replay"):
+        from app.models.edge import StoreNode
+        managed = (await db.scalars(select(StoreNode).where(StoreNode.active.is_(True)))).all()
+        managed_branches = {uuid.UUID(value) for node in managed for value in (node.branch_ids or [])}
+        if managed_branches:
+            statement = statement.where(CashSession.branch_id.not_in(managed_branches))
     sessions = (await db.scalars(statement.order_by(CashSession.work_period_ends_at).with_for_update(
         skip_locked=True))).all()
     for session in sessions:
@@ -440,7 +455,7 @@ async def refund_sale(db: AsyncSession, tenant_id: uuid.UUID, sale_id: uuid.UUID
         if not cash_session:
             raise ValueError("selected cash session is not open for this branch")
         if (cash_session.work_period_ends_at
-                and cash_session.work_period_ends_at <= datetime.now(timezone.utc)):
+                and cash_session.work_period_ends_at <= business_now()):
             raise ValueError("selected cash session work period has ended")
         refunded_by_user_id = payload.get("refunded_by_user_id")
         if not refunded_by_user_id or cash_session.operator_id != uuid.UUID(str(refunded_by_user_id)):
@@ -859,7 +874,8 @@ async def create_held_sale(db: AsyncSession, tenant_id: uuid.UUID, user_id: uuid
         validate_sale_quantity(product, quantity)
         # A hold preserves the displayed price, but cannot be used to smuggle
         # an arbitrary override past the checkout permission check.
-        if unit_price != money(product.selling_price):
+        approved_price = db.info.get("edge_replay", {}).get("product_prices", {}).get(str(product_id), product.selling_price)
+        if unit_price != money(approved_price):
             raise ValueError("held sale price must match the current product price")
         prepared.append((product_id, quantity, unit_price))
         subtotal += money(quantity * unit_price)
@@ -867,7 +883,7 @@ async def create_held_sale(db: AsyncSession, tenant_id: uuid.UUID, user_id: uuid
         tenant_id=tenant_id, branch_id=branch_id, created_by_user_id=user_id,
         customer_id=uuid.UUID(str(customer_id)) if customer_id else None,
         cash_session_id=uuid.UUID(str(payload["cash_session_id"])) if payload.get("cash_session_id") else None,
-        reference=f"HOLD-{datetime.now(timezone.utc):%Y%m%d}-{uuid.uuid4().hex[:8].upper()}",
+        reference=f"HOLD-{business_now():%Y%m%d}-{uuid.uuid4().hex[:8].upper()}",
         note=(payload.get("note") or "").strip() or None, subtotal=money(subtotal),
         line_count=len(prepared),
     )
@@ -936,7 +952,7 @@ async def create_sale(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[str,
         CashSession.branch_id == branch_id, CashSession.status == "open"))
     if not cash_session or not cash_session.cash_point_id:
         raise ValueError("cash session must be open at a cash point")
-    if cash_session.work_period_ends_at and cash_session.work_period_ends_at <= datetime.now(timezone.utc):
+    if cash_session.work_period_ends_at and cash_session.work_period_ends_at <= business_now():
         raise ValueError("cash session work period has ended; open a new terminal session")
     sold_by_user_id = payload.get("sold_by_user_id")
     if not sold_by_user_id or cash_session.operator_id != uuid.UUID(str(sold_by_user_id)):
@@ -979,7 +995,8 @@ async def create_sale(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[str,
             raise ValueError("invalid product or quantity in sale")
         validate_sale_quantity(product, quantity)
         unit_price = money(raw.get("unit_price") or product.selling_price)
-        if unit_price != money(product.selling_price) and not (payload.get("price_override_reason") or "").strip():
+        approved_price = db.info.get("edge_replay", {}).get("product_prices", {}).get(str(product_id), product.selling_price)
+        if unit_price != money(approved_price) and not (payload.get("price_override_reason") or "").strip():
             raise ValueError("a price override requires a reason")
         allocations = await allocate_stock_batches(
             db, tenant_id, branch_id, product_id, quantity, product,
@@ -1042,7 +1059,7 @@ async def create_sale(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[str,
             db, tenant_id, uuid.UUID(str(customer_id)),
             sum((money(payment["amount"]) for payment in credit_payments), Decimal(0)))
     receipt = payload.get("receipt_number") or (
-        f"CP{cash_point.number:02d}-{datetime.now(timezone.utc):%Y%m%d}-{sale_id.hex[:8].upper()}"
+        f"CP{cash_point.number:02d}-{business_now():%Y%m%d}-{sale_id.hex[:8].upper()}"
     )
     employee_id = payload.get("employee_id")
     held_sale_id = payload.get("held_sale_id")
@@ -1140,7 +1157,7 @@ async def create_sale(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[str,
             db.add(Receivable(
                 tenant_id=tenant_id, customer_id=uuid.UUID(str(customer_id)),
                 reference=receipt, description=f"POS credit sale {receipt}", amount=amount,
-                received_amount=0, status="open", branch_id=branch_id, due_date=date.today(),
+                received_amount=0, status="open", branch_id=branch_id, due_date=business_today(),
                 source_type="pos_credit_sale", source_id=sale.id, source_journal_entry_id=journal.id,
             ))
     if taxable_amount > 0:
@@ -1251,7 +1268,7 @@ async def customer_statement(db: AsyncSession, tenant_id: uuid.UUID, customer_id
             return value.date()
         if isinstance(value, date):
             return value
-        return datetime.now(timezone.utc).date()
+        return business_now().date()
 
     rows: list[dict[str, Any]] = []
     opening_balance = Decimal("0")
@@ -1371,7 +1388,7 @@ async def credit_accounts(db: AsyncSession, tenant_id: uuid.UUID) -> dict[str, A
     total_outstanding = Decimal(0)
     total_credited = Decimal(0)
     open_documents = 0
-    today = date.today()
+    today = business_today()
     for receivable in receivables:
         outstanding = money(Decimal(receivable.amount) - Decimal(receivable.received_amount or 0))
         total_credited += Decimal(receivable.amount)
@@ -1443,7 +1460,7 @@ async def settle_pos_credit(db: AsyncSession, tenant_id: uuid.UUID, payload: dic
     settlement_account = await tender_account(db, tenant_id, payload["method"])
     record = await settle_receivable(db, tenant_id, receivable.id, {
         "amount": str(amount),
-        "settled_on": payload.get("settled_on") or date.today(),
+        "settled_on": payload.get("settled_on") or business_today(),
         "payment_account_id": settlement_account.id,
         "reference": payload["reference"],
     }, user_id)

@@ -1,6 +1,7 @@
 """Employee records and tenant-scoped staff access lifecycle."""
 
 import uuid
+from app.core.operation_time import business_now
 from datetime import datetime, timezone
 from typing import Any
 
@@ -764,7 +765,7 @@ async def set_employee_permission_override(
     expires_at = data.expires_at
     if expires_at and expires_at.tzinfo is None:
         expires_at = expires_at.replace(tzinfo=timezone.utc)
-    if expires_at and expires_at <= datetime.now(timezone.utc):
+    if expires_at and expires_at <= business_now():
         raise HTTPException(422, "permission expiry must be in the future")
     try:
         if data.conditions:

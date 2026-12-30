@@ -1,3 +1,4 @@
+from app.core.operation_time import business_now, business_today
 import uuid
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -52,7 +53,7 @@ async def _allocate_batch_numbers(db: AsyncSession, tenant_id: uuid.UUID,
     caller supplies one only when a user or offline payload explicitly did.
     Numbers skip anything already taken for this branch and day.
     """
-    stamp = date.today().strftime("%Y%m%d")
+    stamp = business_today().strftime("%Y%m%d")
     taken = set((await db.scalars(select(ProductBatch.batch_number).where(
         ProductBatch.tenant_id == tenant_id, ProductBatch.branch_id == branch_id,
         ProductBatch.batch_number.like(f"{prefix}-{stamp}-%")))).all())
@@ -118,7 +119,7 @@ async def allocate_stock_batches(db: AsyncSession, tenant_id: uuid.UUID, branch_
         ProductBatch.product_id == product_id, ProductBatch.quantity > 0,
     ).order_by(ProductBatch.expiry_date.is_(None), ProductBatch.expiry_date, ProductBatch.created_at)
         .with_for_update())).all()
-    today = date.today()
+    today = business_today()
     tracked_quantity = sum((Decimal(batch.quantity or 0) for batch in batches), Decimal(0))
     unbatched_quantity = max(Decimal(0), Decimal(balance.quantity or 0) - tracked_quantity)
     remaining = quantity
@@ -164,7 +165,7 @@ async def allocate_stock_batch(db: AsyncSession, tenant_id: uuid.UUID, branch_id
     ).with_for_update())
     if not batch or Decimal(batch.quantity or 0) < quantity:
         raise ValueError("insufficient stock in selected batch")
-    if not include_expired and batch.expiry_date and batch.expiry_date < date.today():
+    if not include_expired and batch.expiry_date and batch.expiry_date < business_today():
         raise ValueError("selected medicine batch has expired")
     return [{
         "batch_number": batch.batch_number,
@@ -275,7 +276,7 @@ async def receive_stock(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[st
     expiry_value = payload.get("expiry_date")
     if expiry_value:
         expiry = expiry_value if isinstance(expiry_value, date) else date.fromisoformat(str(expiry_value))
-        if expiry < date.today():
+        if expiry < business_today():
             raise ValueError("cannot receive already-expired stock")
     # Batch numbers are system-assigned; a user-supplied one (offline payload
     # or API client) is honoured, an absent one is generated so receipts are
@@ -358,7 +359,7 @@ async def receive_opening_stock(db: AsyncSession, tenant_id: uuid.UUID, payload:
 
     for position, item in enumerate(items, start=1):
         expiry = _expiry_date(item.get("expiry_date"))
-        if expiry and expiry < date.today():
+        if expiry and expiry < business_today():
             raise ValueError(f"row {position}: cannot receive already-expired stock")
 
     product_ids = [product.id for product in products]
@@ -923,7 +924,7 @@ async def save_stock_take_lines(db: AsyncSession, tenant_id: uuid.UUID, take_id:
             line.skipped = True
             line.counted_quantity = None
             line.counted_by_user_id = user_id
-            line.counted_at = datetime.now(timezone.utc)
+            line.counted_at = business_now()
             saved += 1
             continue
         counted = Decimal(str(entry.get("counted_quantity")))
@@ -932,7 +933,7 @@ async def save_stock_take_lines(db: AsyncSession, tenant_id: uuid.UUID, take_id:
         line.counted_quantity = counted
         line.skipped = False
         line.counted_by_user_id = user_id
-        line.counted_at = datetime.now(timezone.utc)
+        line.counted_at = business_now()
         if entry.get("notes") is not None:
             line.notes = (str(entry["notes"]) or "").strip()[:240] or None
         saved += 1

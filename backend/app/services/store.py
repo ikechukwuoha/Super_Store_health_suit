@@ -1,3 +1,4 @@
+from app.core.operation_time import business_now
 import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_DOWN
@@ -232,7 +233,7 @@ async def award_sale_loyalty(db: AsyncSession, tenant_id: uuid.UUID, customer_id
         return
     account = await loyalty_account(db, tenant_id, customer_id)
     account.points_balance += points
-    expiry = datetime.now(timezone.utc) + timedelta(days=program.expiry_days) if program.expiry_days else None
+    expiry = business_now() + timedelta(days=program.expiry_days) if program.expiry_days else None
     db.add(LoyaltyTransaction(tenant_id=tenant_id, customer_id=customer_id, account_id=account.id,
                               sale_id=sale_id, transaction_type="earn", points=points,
                               note="Points earned from sale", expires_at=expiry))
@@ -327,8 +328,15 @@ async def expire_loyalty_points_once(db: AsyncSession,
     Returns counters for the maintenance worker log.
     """
     from sqlalchemy import func
-    now = datetime.now(timezone.utc)
+    now = business_now()
+    from app.core.config import settings
+    from app.services.edge_operations import configure_system_capture
+    await configure_system_capture(db, "loyalty.expire")
     scope = [LoyaltyTransaction.tenant_id == tenant_id] if tenant_id else []
+    if not settings.edge_mode and not db.info.get("edge_replay"):
+        from app.models.edge import StoreNode
+        managed_tenants = select(StoreNode.tenant_id).where(StoreNode.active.is_(True))
+        scope.append(LoyaltyTransaction.tenant_id.not_in(managed_tenants))
     expired_earn = {account_id: Decimal(total or 0) for account_id, total in (await db.execute(
         select(LoyaltyTransaction.account_id, func.sum(LoyaltyTransaction.points)).where(
             *scope, LoyaltyTransaction.transaction_type == "earn",

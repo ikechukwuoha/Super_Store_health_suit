@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.authorization import create_default_roles
 from app.models.catalog import Product
-from app.models.licensing import TenantModuleLicense
+from app.models.licensing import LicensePlan, TenantModuleLicense
 from app.models.inventory import ProductBatch, StockBalance
 from app.models.organization import Branch, Tenant, TenantSettings
 from app.models.purchasing import Supplier
@@ -28,6 +28,12 @@ async def apply_bootstrap(db: AsyncSession, snapshot: dict[str, Any]) -> None:
         raise ValueError("a store node database may contain only its enrolled tenant")
     if existing:
         return
+    plan_data = snapshot.get("license_plan")
+    if plan_data and await db.get(LicensePlan, uuid.UUID(str(plan_data["id"]))) is None:
+        from app.services.edge_operations import column_value
+        values = {key: column_value(LicensePlan.__table__.c[key], value) for key, value in plan_data.items()}
+        db.add(LicensePlan(**values))
+        await db.flush()
     plan_expires = tenant_data.get("license_plan_expires_at")
     tenant = Tenant(id=tenant_id, name=tenant_data["name"], slug=tenant_data["slug"],
                     public_id=uuid.UUID(tenant_data["public_id"]),
@@ -57,7 +63,7 @@ async def apply_bootstrap(db: AsyncSession, snapshot: dict[str, Any]) -> None:
         db.add(Branch(id=uuid.UUID(item["id"]), tenant_id=tenant_id, name=item["name"],
                       code=item["code"], active=item["active"]))
     await db.flush()
-    roles = await create_default_roles(db, tenant_id)
+    roles = await create_default_roles(db, tenant_id, commit=False)
     await db.flush()
     for item in snapshot.get("users", []):
         user_id = uuid.UUID(item["id"])
@@ -90,7 +96,7 @@ async def apply_bootstrap(db: AsyncSession, snapshot: dict[str, Any]) -> None:
         db.add(CashPoint(id=uuid.UUID(item["id"]), tenant_id=tenant_id,
                          branch_id=uuid.UUID(item["branch_id"]), number=item["number"], active=item["active"]))
     for item in snapshot.get("stock_balances", []):
-        db.add(StockBalance(tenant_id=tenant_id, branch_id=uuid.UUID(item["branch_id"]),
+        db.add(StockBalance(id=uuid.UUID(item["id"]) if item.get("id") else uuid.uuid4(), tenant_id=tenant_id, branch_id=uuid.UUID(item["branch_id"]),
                             product_id=uuid.UUID(item["product_id"]), quantity=Decimal(item["quantity"])))
     for item in snapshot.get("product_batches", []):
         db.add(ProductBatch(id=uuid.UUID(item["id"]), tenant_id=tenant_id,
@@ -98,6 +104,19 @@ async def apply_bootstrap(db: AsyncSession, snapshot: dict[str, Any]) -> None:
                             batch_number=item["batch_number"],
                             expiry_date=date.fromisoformat(item["expiry_date"]) if item.get("expiry_date") else None,
                             quantity=Decimal(item["quantity"]), unit_cost=Decimal(item["unit_cost"])))
+    await db.flush()
+    if "access" in snapshot:
+        from app.services.edge_access import apply_access_snapshot
+        await apply_access_snapshot(db, tenant_id, snapshot["access"])
+    if "operations" in snapshot:
+        from app.services.edge_snapshot import apply_operational_snapshot
+        await apply_operational_snapshot(db, tenant_id, snapshot["operations"])
+    from app.models.edge import LocalReplicationState
+    state = await db.get(LocalReplicationState, "default")
+    if state is None:
+        state = LocalReplicationState(key="default")
+        db.add(state)
+    state.assigned_branch_ids = snapshot.get("assigned_branch_ids") or [item["id"] for item in snapshot.get("branches", [])]
     await db.flush()
 
 
@@ -107,6 +126,12 @@ async def refresh_reference_data(db: AsyncSession, snapshot: dict[str, Any]) -> 
     Stock balances, product batches, cash sessions, and sales remain local until
     their individual transactional commands have been sent and acknowledged.
     """
+    from app.models.edge import LocalReplicationOutbox
+    from app.services.edge_operations import store_write_lease
+    await store_write_lease(db, exclusive=True)
+    if await db.scalar(select(LocalReplicationOutbox.id).where(
+            LocalReplicationOutbox.status != "acknowledged").limit(1)):
+        raise ValueError("cloud reference refresh is deferred while local work is unacknowledged")
     tenant_data = snapshot["tenant"]
     tenant_id = uuid.UUID(tenant_data["id"])
     tenant = await db.get(Tenant, tenant_id)
@@ -154,13 +179,28 @@ async def refresh_reference_data(db: AsyncSession, snapshot: dict[str, Any]) -> 
         else:
             branch.name, branch.code, branch.active = item["name"], item["code"], item["active"]
 
-    roles = await create_default_roles(db, tenant_id)
+    roles = await create_default_roles(db, tenant_id, commit=False)
+    if "access" in snapshot:
+        from app.models.rbac import Role
+        # Custom roles must exist before assigning refreshed memberships.
+        for item in snapshot["access"].get("roles", []):
+            role = await db.scalar(select(Role).where(
+                Role.tenant_id.is_(None) if item.get("is_global") else Role.tenant_id == tenant_id,
+                Role.name == item["name"]))
+            if role is None:
+                if item["name"].startswith("platform_"):
+                    raise ValueError("platform roles cannot be installed as tenant roles")
+                role = Role(id=uuid.UUID(item["id"]), tenant_id=None if item.get("is_global") else tenant_id,
+                            name=item["name"], is_global=item.get("is_global", False))
+                db.add(role)
+                await db.flush()
+            roles[role.name] = role
     snapshot_user_ids = {uuid.UUID(item["id"]) for item in snapshot.get("users", [])}
     local_memberships = (await db.scalars(select(TenantMembership).where(
         TenantMembership.tenant_id == tenant_id))).all()
-    for local_membership in local_memberships:
-        if local_membership.user_id not in snapshot_user_ids:
-            local_membership.active = False
+    # Explicit inactive memberships are carried in v2 access snapshots.
+    # Absence alone may mean this account was created on an older Hub whose
+    # user writes were not journaled; never silently disable that local account.
     for item in snapshot.get("users", []):
         user_id = uuid.UUID(item["id"])
         user = await db.get(User, user_id)
@@ -223,4 +263,15 @@ async def refresh_reference_data(db: AsyncSession, snapshot: dict[str, Any]) -> 
             point.branch_id, point.number, point.active = (uuid.UUID(item["branch_id"]),
                                                             item["number"], item["active"])
 
+    await db.flush()
+    if "access" in snapshot:
+        from app.services.edge_access import apply_access_snapshot
+        await apply_access_snapshot(db, tenant_id, snapshot["access"])
+    if "operations" in snapshot:
+        from app.services.edge_snapshot import apply_operational_snapshot
+        await apply_operational_snapshot(db, tenant_id, snapshot["operations"], refresh=True)
+    from app.models.edge import LocalReplicationState
+    state = await db.get(LocalReplicationState, "default")
+    if state is not None and snapshot.get("assigned_branch_ids"):
+        state.assigned_branch_ids = snapshot["assigned_branch_ids"]
     await db.flush()

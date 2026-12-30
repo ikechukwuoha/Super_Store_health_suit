@@ -1,3 +1,4 @@
+from app.core.operation_time import business_now, business_today
 import re
 import uuid
 from datetime import date, datetime, timezone
@@ -221,7 +222,7 @@ async def create_stock_upload_order(db: AsyncSession, tenant_id: uuid.UUID,
             elif not can_create_products:
                 row_errors.append(f"row {position} ({label}): creating a product requires the catalogue product permission")
         expiry = _expiry_date(item.get("expiry_date"))
-        if expiry and expiry < date.today():
+        if expiry and expiry < business_today():
             row_errors.append(f"row {position} ({label}): cannot receive already-expired stock")
     seen_codes: set[str] = set()
     seen_new_names: set[str] = set()
@@ -405,7 +406,7 @@ async def create_supplier_invoice_draft(db: AsyncSession, tenant_id: uuid.UUID,
     await assert_supplier_invoice_reference_available(db, tenant_id, supplier_id, supplied_reference)
     supplier_key = "".join(character for character in supplier.code.upper() if character.isalnum())[:12] or "SUPPLIER"
     generated_reference = (
-        f"SIN-{supplier_key}-{datetime.now(timezone.utc):%Y%m%d}-{uuid.uuid4().hex[:6].upper()}"
+        f"SIN-{supplier_key}-{business_now():%Y%m%d}-{uuid.uuid4().hex[:6].upper()}"
     )
     order_kwargs = {
         "tenant_id": tenant_id, "branch_id": branch_id, "supplier_id": supplier_id,
@@ -451,7 +452,7 @@ async def add_supplier_invoice_item(db: AsyncSession, tenant_id: uuid.UUID, orde
     if payload.get("expiry_date"):
         candidate_expiry = payload["expiry_date"]
         candidate_expiry = candidate_expiry if isinstance(candidate_expiry, date) else date.fromisoformat(str(candidate_expiry))
-        if candidate_expiry < date.today():
+        if candidate_expiry < business_today():
             raise ValueError("supplier invoice cannot contain already-expired stock")
     pricing_method = payload.get("pricing_method", "multiplier")
     unit_cost_for_price = money(payload["unit_cost"])
@@ -733,7 +734,7 @@ async def submit_purchase_order(db: AsyncSession, tenant_id: uuid.UUID, order_id
     if not lines:
         raise ValueError("add at least one item before submitting for approval")
     order.status = "pending_approval"
-    order.submitted_at = datetime.now(timezone.utc)
+    order.submitted_at = business_now()
     order.subtotal = money(sum((line.ordered_quantity * line.unit_cost for line in lines), Decimal(0)))
     await audit(db, tenant_id, "purchase_order.submitted", "purchase_order", str(order.id), {
         "order_number": order.order_number, "subtotal": str(order.subtotal),
@@ -790,7 +791,7 @@ async def reject_purchase_order(db: AsyncSession, tenant_id: uuid.UUID, order_id
                          "another approver must review it")
     order.status = "draft"
     order.submitted_at = None
-    order.notes = f"{order.notes or ''}\nRejected {datetime.now(timezone.utc):%Y-%m-%d}: {reason}".strip()
+    order.notes = f"{order.notes or ''}\nRejected {business_now():%Y-%m-%d}: {reason}".strip()
     await audit(db, tenant_id, "purchase_order.rejected", "purchase_order", str(order.id), {
         "order_number": order.order_number, "reason": reason,
     }, device_id, reason=reason)
@@ -851,7 +852,7 @@ async def receive_purchase_order(db: AsyncSession, tenant_id: uuid.UUID, order_i
         if raw.get("expiry_date"):
             received_expiry = raw["expiry_date"]
             received_expiry = received_expiry if isinstance(received_expiry, date) else date.fromisoformat(str(received_expiry))
-            if received_expiry < date.today():
+            if received_expiry < business_today():
                 raise ValueError("cannot receive already-expired stock")
         batch_number = (str(raw["batch_number"]).strip()
                         if raw.get("batch_number") and str(raw["batch_number"]).strip()
@@ -903,7 +904,7 @@ async def receive_purchase_order(db: AsyncSession, tenant_id: uuid.UUID, order_i
         # A completed supplier invoice is a financial and stock record. It is
         # deliberately immutable after this point; corrections need a future
         # reversal workflow rather than editing historical movements.
-        order.locked_at = datetime.now(timezone.utc)
+        order.locked_at = business_now()
     inventory = await account(db, tenant_id, "1200", "Inventory asset", "asset")
     payable = await account(db, tenant_id, "2000", "Accounts payable", "liability")
     journal = JournalEntry(tenant_id=tenant_id, reference_type="purchase_receive",
@@ -916,7 +917,7 @@ async def receive_purchase_order(db: AsyncSession, tenant_id: uuid.UUID, order_i
     db.add(JournalLine(journal_entry_id=journal.id, account_id=payable.id,
                        debit=0, credit=received_total))
     receipt_reference = f"{order.supplier_invoice_number or order.order_number}-RCPT-{journal.id.hex[:8].upper()}"
-    due_date = date.today()
+    due_date = business_today()
     if supplier and supplier.payment_terms_days:
         from datetime import timedelta
         due_date = due_date + timedelta(days=int(supplier.payment_terms_days))
@@ -1061,7 +1062,7 @@ async def create_supplier_return(db: AsyncSession, tenant_id: uuid.UUID,
 
     from app.models.purchasing import SupplierReturn, SupplierReturnLine
     return_id = uuid.UUID(str(payload["supplier_return_id"])) if payload.get("supplier_return_id") else uuid.uuid4()
-    return_number = payload.get("return_number") or f"SR-{datetime.now(timezone.utc):%Y%m%d}-{return_id.hex[:8].upper()}"
+    return_number = payload.get("return_number") or f"SR-{business_now():%Y%m%d}-{return_id.hex[:8].upper()}"
     supplier_return = SupplierReturn(
         id=return_id, tenant_id=tenant_id, branch_id=branch_id, supplier_id=supplier_id,
         return_number=return_number, refund_method=refund_method, reason=reason,
@@ -1198,7 +1199,7 @@ async def void_supplier_return(db: AsyncSession, tenant_id: uuid.UUID, return_id
                            reference=supplier_return.return_number,
                            description=f"Reversed supplier return {supplier_return.return_number}",
                            amount=total, paid_amount=0, status="open",
-                           branch_id=supplier_return.branch_id, due_date=date.today(),
+                           branch_id=supplier_return.branch_id, due_date=business_today(),
                            source_type="supplier_return_void", source_id=supplier_return.id,
                            source_journal_entry_id=journal.id))
     supplier_return.status = "voided"

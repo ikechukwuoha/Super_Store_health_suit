@@ -7,6 +7,7 @@ Overlapping promotions never stack — each sale line gets its single best
 eligible promotion, which keeps every receipt's discount explainable.
 """
 
+from app.core.operation_time import business_now
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -108,7 +109,7 @@ async def evaluate_basket(db: AsyncSession, tenant_id: uuid.UUID, branch_id: uui
     """
     if not lines:
         return Decimal("0.00"), {}
-    now = datetime.now(timezone.utc)
+    now = business_now()
     promotions = (await db.scalars(select(Promotion).where(
         Promotion.tenant_id == tenant_id,
         Promotion.active.is_(True),
@@ -130,7 +131,7 @@ async def evaluate_basket(db: AsyncSession, tenant_id: uuid.UUID, branch_id: uui
 
 
 def promotion_is_running(promotion: Promotion, now: datetime | None = None) -> bool:
-    current = now or datetime.now(timezone.utc)
+    current = now or business_now()
     return bool(promotion.active) and _window_matches(promotion, current)
 
 

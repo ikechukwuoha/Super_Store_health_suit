@@ -5,6 +5,7 @@ value until it is spent. Redemption at the till is a payment method: the
 liability clears against revenue in the sale's own journal.
 """
 
+from app.core.operation_time import business_now
 import secrets
 import uuid
 from datetime import datetime, timezone
@@ -25,7 +26,7 @@ MAX_GIFT_CARD_VALUE = Decimal("5000000.00")
 
 
 def _card_is_usable(card: GiftCard, at: datetime | None = None) -> None:
-    now = at or datetime.now(timezone.utc)
+    now = at or business_now()
     if card.status != "active":
         raise ValueError("this gift card is not active")
     if card.expires_at is not None:

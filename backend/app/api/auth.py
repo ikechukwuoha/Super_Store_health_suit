@@ -17,6 +17,8 @@ from app.core.security import (
     assert_user_administration_access,
     current_actor,
     hash_password,
+    load_active_actor,
+    workspace_uses_hub,
     verify_password,
 )
 from app.db.session import get_db
@@ -327,12 +329,12 @@ async def login(data: LoginRequest, response: Response, db: AsyncSession = Depen
         platform_console=data.platform_console,
     )
     tenant = await db.get(Tenant, membership.tenant_id)
-    # Offline-only workspaces are intentionally reachable only through their
-    # on-site API. The local node runs with EDGE_MODE, while the cloud returns
-    # an indistinguishable not-found response to ordinary tenant logins.
-    if (not settings.edge_mode and tenant and tenant.operating_mode == "offline"
+    # Managers may inspect replicated reports on the server. Business writes
+    # remain confined to the Hub by current_actor on every mutation endpoint.
+    if (not settings.edge_mode and tenant and await workspace_uses_hub(db, tenant)
             and not await actor_is_platform_super_admin(db, membership)):
-        raise HTTPException(404, "not found")
+        await load_active_actor(db, user.id, tenant.id, allow_cloud_read=True,
+                                allow_password_change=True)
     tokens = await issue_authenticated_session(db, membership, user.id)
     await db.commit()
     _set_refresh_cookie(response, tokens["refresh_token"])
@@ -664,7 +666,15 @@ async def authorization_context(
         raise HTTPException(401, "active tenant membership required")
     context = await get_authorization_context(db, membership)
     tenant = await db.get(Tenant, actor.tenant_id)
+    read_only = bool(not settings.edge_mode and tenant and await workspace_uses_hub(db, tenant)
+                     and not actor.is_platform_super_admin)
+    if read_only:
+        readable = {code for code in context["permissions"] if code.endswith(".read")
+                    or code in {"reports.cross_branch", "pos.history.company", "pos.sessions.company"}}
+        context["permissions"] = sorted(readable)
+        context["policies"] = [row for row in context["policies"] if row["permission_code"] in readable]
     return {
+        "deployment_read_only": read_only,
         "user_id": str(actor.user_id),
         "tenant_id": str(actor.tenant_id),
         "tenant_public_id": str(tenant.public_id) if tenant else None,
@@ -1096,3 +1106,113 @@ async def get_permissions_for_role(
         "role": role.name,
         "permissions": await get_role_permissions(db, role),
     }
+
+
+# StoreHub: permission-filtered activity feed. Never return raw audit payloads.
+_NOTIFY = {}
+def _notify_group(types, permissions, path):
+    for name in types.split():
+        _NOTIFY[name] = (permissions.split(), path)
+
+_notify_group("purchase_order stock_upload supplier supplier_return", "purchasing.read", "/purchasing")
+_notify_group("stock_movement stock_count stock_take stock_import stock_reset inventory_write_off stock_transfer", "inventory.adjust inventory.receive", "/inventory")
+_notify_group("product product_catalogue product_category", "catalog.product.read inventory.read", "/inventory?tab=catalogue")
+_notify_group("sale held_sale gift_card", "sales.read pos.history.company", "/pos")
+_notify_group("sale_return", "sales.refund sales.read", "/returns")
+_notify_group("cash_session", "pos.sessions.company", "/terminal-sessions")
+_notify_group("cash_point cash_point_set till_device", "pos.cash_points.manage cash_sessions.open", "/pos")
+_notify_group("customer", "customers.read", "/contacts")
+_notify_group("customer_loyalty_account loyalty_program", "crm.read", "/crm")
+_notify_group("promotion", "promotions.read", "/pos")
+_notify_group("quote", "quotes.read", "/pos")
+_notify_group("account bank_statement budget fiscal_period journal_entry payable receivable", "accounting.read", "/accounting")
+_notify_group("tax_rate", "taxes.read", "/accounting")
+_notify_group("expense", "expenses.read accounting.read", "/expenses")
+_notify_group("employee", "employees.read", "/people")
+_notify_group("employee_compensation employee_loan nigerian_payroll_policy payroll_remittance payroll_run", "payroll.read", "/payroll")
+_notify_group("permission role tenant_membership user", "users.administer roles.manage", "/security")
+_notify_group("license_payment license_plan", "billing.purchase", "/settings/payment")
+_notify_group("store_node", "sync.commands.read", "/sync")
+_notify_group("branch tenant tenant_settings alert", "tenant.update", "/settings")
+
+def _notify_route(event, own):
+    kind, action = event.entity_type, event.action
+    perms, path = _NOTIFY.get(kind, (["audit.read"], "/security"))
+    if kind in ("stock_upload","purchase_order"):
+        if any(x in action for x in ("approved","posted_for_receipt","partially_received")):
+            perms = perms + ["purchasing.receive"]
+        if any(x in action for x in ("created","submitted","invoice_started","invoice_updated")):
+            perms = perms + ["purchasing.approve"]
+    if own and kind in ("sale","held_sale","cash_session"):
+        perms = perms + ["sales.create" if kind != "cash_session" else "cash_sessions.open"]
+        path = "/pos"
+    if kind=="stock_transfer": path="/inventory?tab=transfer"
+    if kind in ("stock_count","stock_take"): path="/inventory?tab=counts"
+    if kind=="inventory_write_off": path="/inventory?tab=writeoffs"
+    return perms,path
+
+@router.get("/notifications")
+async def storehub_notifications(response: Response, cursor: uuid.UUID | None = None,
+        actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)):
+    from app.core.authorization import has_permission
+    from app.models.purchasing import PurchaseOrder, SupplierReturn
+    from app.models.sales import Sale, SaleReturn, HeldSale, Quote
+    from app.models.inventory import StockMovement, StockCount, StockTake, InventoryWriteOff, StockTransfer
+    from sqlalchemy import tuple_
+    response.headers["Cache-Control"]="private, no-store"
+    tenant=actor.tenant_id
+    query=select(AuditEvent).where(AuditEvent.tenant_id==tenant)
+    if cursor:
+        anchor=await db.scalar(query.where(AuditEvent.id==cursor))
+        if not anchor: raise HTTPException(400,"Unknown activity cursor")
+        query=query.where(tuple_(AuditEvent.created_at,AuditEvent.id)<tuple_(anchor.created_at,anchor.id))
+    rows=(await db.scalars(query.order_by(AuditEvent.created_at.desc(),AuditEvent.id.desc()).limit(151))).all()
+    models={"purchase_order":PurchaseOrder,"stock_upload":PurchaseOrder,"supplier_return":SupplierReturn,
+        "sale":Sale,"sale_return":SaleReturn,"held_sale":HeldSale,"quote":Quote,
+        "cash_session":CashSession,"cash_point":CashPoint,"stock_movement":StockMovement,
+        "stock_count":StockCount,"stock_take":StockTake,"inventory_write_off":InventoryWriteOff,
+        "stock_transfer":StockTransfer}
+    needed={}
+    for event in rows[:150]:
+        model=models.get(event.entity_type)
+        if model:
+            try: needed.setdefault(model,set()).add(uuid.UUID(str(event.entity_id)))
+            except ValueError: pass
+    records={}
+    for model, ids in needed.items():
+        if ids:
+            for obj in (await db.scalars(select(model).where(model.tenant_id==tenant,model.id.in_(ids)))).all():
+                records[model,str(obj.id)]=obj
+    allowed={}
+    result=[]
+    scope={str(x) for x in actor.branch_ids}
+    global_types=set("product product_catalogue product_category supplier branch tenant tenant_settings role permission license_payment license_plan loyalty_program tax_rate promotion".split())
+    for event in rows[:150]:
+        kind=event.entity_type
+        obj=records.get((models.get(kind),str(event.entity_id)))
+        branches=set()
+        for field in ("branch_id","source_branch_id","destination_branch_id"):
+            value=getattr(obj,field,None)
+            if value: branches.add(str(value))
+            elif obj is None:
+                for data in (event.after_data,event.before_data):
+                    if isinstance(data,dict) and data.get(field): branches.add(str(data[field]))
+        if kind=="branch": branches.add(str(event.entity_id))
+        if scope:
+            if branches and not branches.intersection(scope): continue
+            if not branches and kind not in global_types: continue
+        branch=next(iter(sorted(branches & scope if scope else branches)),None)
+        own=actor.user_id in (event.actor_id,getattr(obj,"operator_id",None),getattr(obj,"sold_by_user_id",None),getattr(obj,"created_by_user_id",None))
+        perms,path=_notify_route(event,own)
+        for permission in perms:
+            key=(permission,branch,kind,event.entity_id,event.action)
+            if key not in allowed:
+                allowed[key]=await has_permission(db,actor,permission,resource={"branch_id":branch,"entity_type":kind,"entity_id":event.entity_id,"action":event.action})
+            if allowed[key]: break
+        else: continue
+        reference=getattr(obj,"order_number",None) or getattr(obj,"receipt_number",None) or getattr(obj,"session_number",None)
+        title=event.action.replace("."," ").replace("_"," ").strip().capitalize()
+        result.append({"id":str(event.id),"title":title,"reference":str(reference or ""),
+            "time":event.created_at.isoformat(),"path":path})
+    return {"scope":str(tenant)+"."+str(actor.user_id),"items":result,
+            "next":str(rows[149].id) if len(rows)>150 else None}

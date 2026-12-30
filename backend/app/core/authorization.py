@@ -1,3 +1,4 @@
+from app.core.operation_time import business_now
 import fnmatch
 import uuid
 from datetime import datetime, timezone
@@ -81,7 +82,7 @@ PERMISSIONS: dict[str, str] = {
     # allowlists. Every new code is automatically granted to owner/admin and
     # platform roles via set(PERMISSIONS); custom roles may be granted them
     # explicitly, and no code may ever be conditionally "forgotten" for one
-    # role again — that drift class is what these codes eliminate.
+    # role again â€” that drift class is what these codes eliminate.
     "users.administer": "Administer staff identities, access, and roles",
     "pos.receipts.void": "Void posted receipts",
     "pos.cash_points.manage": "Provision and configure POS cash points",
@@ -148,31 +149,42 @@ GLOBAL_ROLE_PERMISSIONS = {
 }
 
 
-async def seed_permissions(db: AsyncSession) -> None:
+async def seed_permissions(db: AsyncSession, *, commit: bool = True) -> None:
     for code, description in PERMISSIONS.items():
         if not await db.scalar(select(Permission).where(Permission.code == code)):
             db.add(Permission(code=code, description=description))
-    await db.commit()
+    if commit:
+        await db.commit()
+    else:
+        await db.flush()
 
 
-async def create_default_roles(db: AsyncSession, tenant_id: uuid.UUID) -> dict[str, Role]:
-    await seed_permissions(db)
+async def create_default_roles(db: AsyncSession, tenant_id: uuid.UUID, *, commit: bool = True) -> dict[str, Role]:
+    await seed_permissions(db, commit=False)
     permissions = {item.code: item for item in (await db.scalars(select(Permission))).all()}
     roles: dict[str, Role] = {}
     for name, permission_codes in DEFAULT_ROLE_PERMISSIONS.items():
         role = await db.scalar(select(Role).where(Role.tenant_id == tenant_id, Role.name == name))
-        if not role:
+        created = role is None
+        if created:
             role = Role(tenant_id=tenant_id, name=name, description=f"System {name} role", is_system=True)
             db.add(role)
             await db.flush()
         roles[name] = role
+        if not created:
+            # A manager may have deliberately restricted a built-in tenant
+            # role. Restarting a Hub must not silently restore removed grants.
+            continue
         existing = {item.permission_id for item in (await db.scalars(
             select(RolePermission).where(RolePermission.role_id == role.id))).all()}
         for code in permission_codes:
             permission = permissions[code]
             if permission.id not in existing:
                 db.add(RolePermission(role_id=role.id, permission_id=permission.id, effect="allow"))
-    await db.commit()
+    if commit:
+        await db.commit()
+    else:
+        await db.flush()
     return roles
 
 
@@ -243,7 +255,7 @@ def permission_assignment_active(expires_at: datetime | None, now: datetime | No
     """Return whether a direct user permission has not reached its expiry."""
     if expires_at is None:
         return True
-    current_time = now or datetime.now(timezone.utc)
+    current_time = now or business_now()
     if expires_at.tzinfo is None:
         expires_at = expires_at.replace(tzinfo=timezone.utc)
     return expires_at > current_time
@@ -280,6 +292,7 @@ async def _evaluate(db: AsyncSession, actor: CurrentActor, permission_code: str,
         TenantMembership.active.is_(True)))
     if not membership:
         raise HTTPException(403, "active tenant membership required")
+    # Billing stays available to authorized users before they buy or renew a module.
     module = next((name for prefix, name in (
         ("sales.", "store"), ("cash_sessions.", "store"), ("customers.", "store"), ("crm.", "store"),
         ("promotions.", "store"), ("quotes.", "store"),
@@ -287,15 +300,12 @@ async def _evaluate(db: AsyncSession, actor: CurrentActor, permission_code: str,
         ("catalog.product.", "store"),
         ("accounting.", "accounting"), ("expenses.", "accounting"),
         ("payroll.", "accounting"),
-        # Capability codes route to their feature module for licensing.
-        # users.* is core tenancy (staff administration is not a paid
-        # module); pos.* and billing.* belong to the retail module.
-        ("pos.", "store"), ("billing.", "store"),
+        ("pos.", "store"),
     ) if permission_code.startswith(prefix)), None)
     if module:
         # Platform licensing bypass is identity-based (is_platform_super_admin
         # is resolved from the membership's global role_id in current_actor),
-        # not name-based — a tenant-local role named platform_super_admin has
+        # not name-based â€” a tenant-local role named platform_super_admin has
         # zero grants and must not also bypass module licensing.
         await require_module_access(
             db,

@@ -43,7 +43,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
     def __init__(self, app):
         super().__init__(app)
         self.hits: dict[tuple[str, str], deque[float]] = defaultdict(deque)
-        self.redis = Redis.from_url(settings.redis_url, decode_responses=True) if settings.redis_url and Redis else None
+        self.redis = Redis.from_url(settings.redis_url, decode_responses=True) if settings.redis_url and Redis and not settings.edge_mode else None
 
     async def dispatch(self, request: Request, call_next):
         bucket, strict_auth_limit = rate_limit_bucket(request.url.path)

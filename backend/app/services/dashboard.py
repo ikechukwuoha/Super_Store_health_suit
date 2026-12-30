@@ -1,5 +1,6 @@
 """Decision-oriented dashboard projections built from operational records."""
 
+from app.core.operation_time import business_now
 import uuid
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
@@ -140,7 +141,7 @@ async def _action_queue(db: AsyncSession, tenant_id: uuid.UUID, inventory: dict[
     session_filters = [CashSession.tenant_id == tenant_id, CashSession.status == "open"]
     if branch_id:
         session_filters.append(CashSession.branch_id == branch_id)
-    now = datetime.now(timezone.utc)
+    now = business_now()
     overdue_sessions = await db.scalar(select(func.count(CashSession.id)).where(
         *session_filters, CashSession.work_period_ends_at.is_not(None), CashSession.work_period_ends_at <= now))
     if overdue_sessions:

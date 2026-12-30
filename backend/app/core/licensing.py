@@ -1,5 +1,6 @@
 """Tenant module definitions, enablement, and add-on licence checks."""
 
+from app.core.operation_time import business_now
 import uuid
 from datetime import datetime, timezone
 
@@ -71,7 +72,7 @@ def filter_licensed_modules(modules: list[str]) -> list[str]:
 
 
 async def get_licensed_modules(db: AsyncSession, tenant_id: uuid.UUID) -> list[str]:
-    now = datetime.now(timezone.utc)
+    now = business_now()
     records = (await db.scalars(select(TenantModuleLicense).where(
         TenantModuleLicense.tenant_id == tenant_id))).all()
 

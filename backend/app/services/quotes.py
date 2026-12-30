@@ -6,6 +6,7 @@ sale engine applies stock availability, promotions, and journals at the
 moment of payment — not at the moment of quoting.
 """
 
+from app.core.operation_time import business_now, business_today
 import uuid
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -26,7 +27,7 @@ QUOTE_STATUSES = {"draft", "sent", "accepted", "declined", "converted", "expired
 
 
 def _quote_is_expired(quote: Quote) -> bool:
-    return quote.status in {"draft", "sent", "accepted"} and quote.valid_until < date.today()
+    return quote.status in {"draft", "sent", "accepted"} and quote.valid_until < business_today()
 
 
 def effective_status(quote: Quote) -> str:
@@ -102,7 +103,7 @@ async def create_quote(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[str
 
     quote_id = uuid.uuid4()
     quote = Quote(id=quote_id, tenant_id=tenant_id, branch_id=branch_id,
-                  quote_number=f"QT-{datetime.now(timezone.utc):%Y%m%d}-{quote_id.hex[:8].upper()}",
+                  quote_number=f"QT-{business_now():%Y%m%d}-{quote_id.hex[:8].upper()}",
                   customer_id=customer_id, created_by_user_id=user_id, status="draft",
                   subtotal=subtotal, discount=discount,
                   discount_reason=(payload.get("discount_reason") or "").strip() or None,

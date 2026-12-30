@@ -1,3 +1,4 @@
+from app.core.operation_time import business_today
 import uuid
 from datetime import date, timedelta
 
@@ -104,7 +105,7 @@ async def inventory_health(branch_id: uuid.UUID, expiry_within_days: int = 90,
                  for product, balance in balances
                  if (balance.quantity if balance else 0) < LOW_STOCK_QUANTITY
                  or (balance.quantity if balance else 0) <= product.reorder_level]
-    cutoff = date.today() + timedelta(days=expiry_within_days)
+    cutoff = business_today() + timedelta(days=expiry_within_days)
     batches = (await db.execute(select(ProductBatch, Product).join(
         Product, Product.id == ProductBatch.product_id).where(
             ProductBatch.tenant_id == actor.tenant_id, ProductBatch.branch_id == branch_id,
@@ -112,7 +113,7 @@ async def inventory_health(branch_id: uuid.UUID, expiry_within_days: int = 90,
             ProductBatch.expiry_date <= cutoff).order_by(ProductBatch.expiry_date))).all()
     alerts = [{"product_id": str(batch.product_id), "stock_code": product.sku, "name": product.name,
                "batch_number": batch.batch_number, "quantity": str(batch.quantity),
-               "expiry_date": batch.expiry_date.isoformat(), "expired": batch.expiry_date < date.today()}
+               "expiry_date": batch.expiry_date.isoformat(), "expired": batch.expiry_date < business_today()}
               for batch, product in batches]
     return {"low_stock": low_stock, "expiry_alerts": alerts,
             "expired_count": sum(1 for item in alerts if item["expired"]),
@@ -129,7 +130,7 @@ async def list_batches(branch_id: uuid.UUID, expired_only: bool = False,
         ProductBatch.tenant_id == actor.tenant_id, ProductBatch.branch_id == branch_id,
         ProductBatch.quantity > 0)
     if expired_only:
-        statement = statement.where(ProductBatch.expiry_date.is_not(None), ProductBatch.expiry_date < date.today())
+        statement = statement.where(ProductBatch.expiry_date.is_not(None), ProductBatch.expiry_date < business_today())
     rows = (await db.execute(statement.order_by(ProductBatch.expiry_date, Product.name))).all()
     return [{"product_id": str(product.id), "stock_code": product.sku, "name": product.name,
              "manufacturer": product.manufacturer,
@@ -194,17 +195,158 @@ async def bulk_receive(data: BulkInventoryReceive, actor: CurrentActor = Depends
     return result
 
 
+from app.models.purchasing import PurchaseOrder, Supplier
+from app.schemas.purchasing import SupplierInvoiceItem, SupplierInvoiceDraftCreate
+from app.services.purchasing import create_supplier_invoice_draft, add_supplier_invoice_item
+from app.services.common import money
+from sqlalchemy.exc import IntegrityError
+from decimal import Decimal
+
+class HubUpload(StockUpsertRequest):
+    supplier_id: uuid.UUID | None = None
+
+async def stock_context(data, actor, db, lock=False):
+    bid = data.branch_id
+    ref, reason = data.source_reference.strip(), data.reason.strip()
+    await authorize(db, actor, "inventory.receive", request={"branch_id": str(bid)})
+    assert_branch_access(actor, bid)
+    await authorize(db, actor, "purchasing.create", request={"branch_id": str(bid)})
+    if len(ref)<2 or len(reason)<2:
+        raise HTTPException(422,"Reference and reason each need at least two characters.")
+    try:
+        assert_local_branch_scope([str(bid)])
+    except ValueError as exc:
+        raise HTTPException(403,str(exc)) from exc
+    if lock:
+        # Serialize imports for this tenant, including simultaneous retries.
+        from app.models.organization import Tenant
+        await db.scalar(select(Tenant.id).where(Tenant.id==actor.tenant_id).with_for_update())
+    existing=await db.scalar(select(PurchaseOrder).where(
+        PurchaseOrder.tenant_id==actor.tenant_id,
+        PurchaseOrder.notes.istartswith("Stock upload "+ref+": ",autoescape=True)
+    ).limit(1))
+    if existing:
+        if existing.branch_id != bid:
+            raise HTTPException(409,"Reference already used at another branch. Check Purchasing.")
+        raise HTTPException(409,f"Already recorded as {existing.order_number} ({existing.status}). Check Purchasing before receiving. No new order was created.")
+    suppliers=(await db.scalars(select(Supplier).where(
+        Supplier.tenant_id==actor.tenant_id,Supplier.active.is_(True)
+    ).order_by(Supplier.name))).all()
+    return [{"id":str(x.id),"name":x.name,"code":x.code} for x in suppliers]
+
+@router.post("/stock-upload-check")
+async def check_stock_upload(data: HubUpload, actor: CurrentActor = Depends(current_actor),
+                             db: AsyncSession = Depends(get_db)):
+    return {"suppliers":await stock_context(data,actor,db),"edge":edge_mode_enabled()}
+
+async def save_stock_draft(data, actor, db):
+    suppliers=await stock_context(data,actor,db,True)
+    if not any(x["id"]==str(data.supplier_id) for x in suppliers):
+        raise HTTPException(422,"Select an existing supplier synced from the online store.")
+    tid=actor.tenant_id
+    branches=[str(data.branch_id)]
+    ref=data.source_reference.strip()
+    marker="Stock upload "+ref+": "+data.reason.strip()
+    items=data.items
+    total=sum(money(x.quantity*x.unit_cost) for x in items)
+    codes=[(x.stock_code or "").strip().upper() for x in items]
+    if not all(codes) or len(set(codes))!=len(items):
+        raise ValueError("Use a unique stock code for each row so the same codes reach the cloud.")
+    products={p.sku.upper():p for p in (await db.scalars(select(Product).where(
+        Product.tenant_id==tid,func.upper(Product.sku).in_(codes)))).all()}
+    can_create=await has_permission(db,actor,"catalog.product.create")
+    batches=set()
+    lines=[]
+    for idx,(row,code) in enumerate(zip(items,codes),1):
+        product=products.get(code)
+        if product and not product.active:
+            raise ValueError(f"Stock line {idx}: inactive product.")
+        if not product and not can_create:
+            raise HTTPException(403,"New items require catalogue product creation permission.")
+        name=product.name if product else (row.name or "").strip()
+        price=row.selling_price if row.selling_price is not None else (product.selling_price if product else None)
+        if len(name)<2 or price is None:
+            raise ValueError(f"Stock line {idx}: supply a product name and selling price.")
+        if row.expiry_date and row.expiry_date<business_today():
+            raise ValueError(f"Stock line {idx}: item is expired.")
+        batch=(row.batch_number or "").strip()
+        if row.expiry_date and not batch:
+            raise ValueError(f"Stock line {idx}: supply a batch number with the expiry date.")
+        if batch:
+            if batch in batches or await db.scalar(select(ProductBatch.id).where(
+                ProductBatch.tenant_id==tid,ProductBatch.branch_id==data.branch_id,ProductBatch.batch_number==batch)):
+                raise ValueError(f"Stock line {idx}: batch number already used.")
+            batches.add(batch)
+        line=SupplierInvoiceItem(product_id=product.id if product else None,stock_code=code,
+            name=name,quantity=row.quantity,unit_cost=row.unit_cost,selling_price=price,
+            pricing_method="manual",batch_number=batch or None,expiry_date=row.expiry_date).model_dump(mode="json")
+        line["purchase_order_line_id"]=str(uuid.uuid4())
+        if not product:
+            line["created_product_id"]=str(uuid.uuid4())
+        lines.append(line)
+    payload=SupplierInvoiceDraftCreate(branch_id=data.branch_id,supplier_id=data.supplier_id,
+        supplier_invoice_total=total,notes=marker).model_dump(mode="json")
+    payload["purchase_order_id"]=str(uuid.uuid4())
+    order=await create_supplier_invoice_draft(db,tid,payload,str(actor.user_id))
+    payload.update(order_number=order.order_number,supplier_invoice_number=order.supplier_invoice_number)
+    await enqueue_local_command(db,tid,"purchasing.invoice_draft.create",actor.user_id,branches,payload)
+    for idx,line in enumerate(lines,1):
+        try:
+            await add_supplier_invoice_item(db,tid,order.id,line,str(actor.user_id))
+        except ValueError as exc:
+            raise ValueError(f"Stock line {idx}: {exc}") from exc
+        line["order_id"]=str(order.id)
+        await enqueue_local_command(db,tid,"purchasing.invoice_draft.add_line",actor.user_id,branches,line)
+    return {"line_count":len(lines),"order_number":order.order_number,"queued":True,
+            "purchase_order_id":str(order.id),"status":order.status}
+
 @router.post("/upsert")
-async def upsert_stock(data: StockUpsertRequest, actor: CurrentActor = Depends(current_actor),
+async def upsert_stock(data: HubUpload, actor: CurrentActor = Depends(current_actor),
+                       db: AsyncSession = Depends(get_db)):
+    if not edge_mode_enabled() or data.supplier_id is None:
+        return await online_stock_upload(data,actor,db)
+    try:
+        result=await save_stock_draft(data,actor,db)
+        await db.commit()
+        return result
+    except (ValueError,IntegrityError) as exc:
+        await db.rollback()
+        raise HTTPException(400,str(exc) if isinstance(exc,ValueError) else "Import conflict. Check existing products and orders.") from exc
+    except Exception:
+        await db.rollback()
+        raise
+
+
+@router.get("/stock-upload-reference")
+async def find_upload(branch_id: uuid.UUID, reference: str = Query(min_length=2,max_length=120),
+                      actor: CurrentActor = Depends(current_actor),db: AsyncSession = Depends(get_db)):
+    await authorize(db,actor,"inventory.receive",request={"branch_id":str(branch_id)})
+    assert_branch_access(actor,branch_id)
+    try:
+        assert_local_branch_scope([str(branch_id)])
+    except ValueError as exc:
+        raise HTTPException(403,str(exc)) from exc
+    from app.models.purchasing import PurchaseOrderLine as Line
+    rows=(await db.execute(select(PurchaseOrder.order_number,PurchaseOrder.status,
+        func.count(Line.id),func.sum(Line.ordered_quantity),func.sum(Line.received_quantity))
+        .outerjoin(Line,Line.purchase_order_id==PurchaseOrder.id)
+        .where(PurchaseOrder.tenant_id==actor.tenant_id,PurchaseOrder.branch_id==branch_id,
+               PurchaseOrder.notes.istartswith("Stock upload "+reference.strip()+": ",autoescape=True))
+        .group_by(PurchaseOrder.id,PurchaseOrder.order_number,PurchaseOrder.status))).all()
+    return [{"number":n,"status":s,"lines":l,"ordered":str(o or 0),"received":str(r or 0)} for n,s,l,o,r in rows]
+
+async def online_stock_upload(data: StockUpsertRequest, actor: CurrentActor = Depends(current_actor),
                        db: AsyncSession = Depends(get_db)):
     """Spreadsheet upsert: create missing products and one draft purchase order.
 
-    Deliberately online-only — product creation has no offline command replay,
+    Deliberately online-only â€” product creation has no offline command replay,
     so this must never be enqueued for store nodes. Stock arrives when the
     draft order is reviewed and received in Purchasing, like any other PO.
     """
     await authorize(db, actor, "inventory.receive", request={"branch_id": str(data.branch_id)})
     assert_branch_access(actor, data.branch_id)
+    if edge_mode_enabled():
+        raise HTTPException(409, "Open Inventory in the cloud to upload this file. The cloud assigns the Stock upload supplier automatically.")
     can_create_products = await has_permission(db, actor, "catalog.product.create")
     try:
         result = await create_stock_upload_order(db, actor.tenant_id, data.model_dump(mode="json"),

@@ -131,6 +131,7 @@ class LocalReplicationState(Base):
     last_backup_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_backup_sequence: Mapped[int] = mapped_column(Integer, default=0)
     last_backup_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    assigned_branch_ids: Mapped[list[str]] = mapped_column(JSON, default=list, server_default="[]")
 
 
 class LocalReplicationOutbox(UUIDAuditMixin, Base):

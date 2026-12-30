@@ -67,7 +67,7 @@ async def current_store_node(
     node_secret: Annotated[str, Header(alias="X-Store-Node-Secret")],
     db: Annotated[AsyncSession, Depends(get_db)],
 ) -> StoreNode:
-    node = await db.scalar(select(StoreNode).where(StoreNode.node_key == node_key))
+    node = await db.scalar(select(StoreNode).where(StoreNode.node_key == node_key).with_for_update())
     supplied_hash = hash_node_secret(node_secret)
     if not node or not node.active or not secrets.compare_digest(node.secret_hash, supplied_hash):
         raise HTTPException(401, "invalid or inactive store node credentials")
@@ -106,6 +106,11 @@ async def edge_actor(db: AsyncSession, node: StoreNode, actor_user_id: str) -> C
         raise ValueError("edge command actor no longer has an active tenant membership")
     node_branches = {uuid.UUID(value) for value in (node.branch_ids or [])}
     membership_branches = {uuid.UUID(value) for value in (membership.branch_ids or [])}
+    from app.models.organization import Employee
+    primary_branch = await db.scalar(select(Employee.branch_id).where(
+        Employee.tenant_id == node.tenant_id, Employee.user_id == user.id).limit(1))
+    if primary_branch:
+        membership_branches = {primary_branch}
     scoped_branches = node_branches & membership_branches if membership_branches else node_branches
     return CurrentActor(user_id=user.id, tenant_id=node.tenant_id, role=membership.role,
                         branch_ids=scoped_branches, attributes=user.attributes or {},
@@ -115,6 +120,9 @@ async def edge_actor(db: AsyncSession, node: StoreNode, actor_user_id: str) -> C
 async def apply_edge_command(db: AsyncSession, node: StoreNode, command_type: str,
                              envelope: dict) -> dict:
     """Validate and apply one store-local command at the cloud boundary."""
+    if command_type == "store.operation":
+        from app.services.edge_operations import replay_operation
+        return await replay_operation(db, node, envelope)
     payload = envelope.get("command")
     actor_user_id = envelope.get("actor_user_id")
     if not isinstance(payload, dict) or not isinstance(actor_user_id, str):

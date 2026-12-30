@@ -1,3 +1,4 @@
+from app.core.operation_time import business_now
 import uuid
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
@@ -190,12 +191,22 @@ async def cash_session_summaries(
 @router.get("/products")
 async def list_sellable_products(branch_id: uuid.UUID, query: str | None = None, limit: int = 18,
                                  product_ids: list[uuid.UUID] = Query(default=[]),
+                                 lookup: str = "prefix", offset: int = 0,
                                  actor: CurrentActor = Depends(current_actor),
                                  db: AsyncSession = Depends(get_db)):
     """Search POS-enabled products without loading the entire catalogue."""
     await authorize(db, actor, "sales.create")
     assert_branch_access(actor, branch_id)
-    search = product_search_filter(query, db.get_bind().dialect.name)
+    term = (query or "").strip()
+    if lookup == "contains":
+        search = Product.name.icontains(term, autoescape=True) if term else Product.id.is_not(None)
+    elif lookup == "exact":
+        if not term:
+            return []
+        search = or_(func.lower(Product.sku) == term.lower(),
+                     func.lower(Product.barcode) == term.lower())
+    else:
+        search = product_search_filter(query, db.get_bind().dialect.name)
     if search is None and not product_ids:
         return []
     limit = max(1, min(limit, 50))
@@ -212,7 +223,7 @@ async def list_sellable_products(branch_id: uuid.UUID, query: str | None = None,
         StockBalance, and_(StockBalance.product_id == Product.id,
                            StockBalance.tenant_id == actor.tenant_id,
                            StockBalance.branch_id == branch_id)).where(*filters).order_by(
-        Product.name, Product.sku).limit(limit))).all()
+        Product.name, Product.sku, Product.id).offset(max(0, offset)).limit(limit))).all()
     return [{"id": str(product.id), "stock_code": product.sku, "name": product.name,
              "barcode": product.barcode,
              "selling_price": str(product.selling_price), "active": product.active,
@@ -382,7 +393,7 @@ async def list_cash_points(branch_id: uuid.UUID, actor: CurrentActor = Depends(c
     next_terminal_number = await db.scalar(select(func.coalesce(func.max(CashPoint.number), 0)).where(
         CashPoint.tenant_id == actor.tenant_id))
     subscription_active = bool(tenant and tenant.license_plan_id and tenant.license_plan_expires_at
-                               and tenant.license_plan_expires_at > datetime.now(timezone.utc))
+                               and tenant.license_plan_expires_at > business_now())
     result = {"cash_point_limit": tenant.cash_point_limit if tenant else 0,
             "configured_count": int(configured_count or 0),
             "next_terminal_number": int(next_terminal_number or 0) + 1,
@@ -438,7 +449,7 @@ async def create_cash_points(data: CashPointCreate, actor: CurrentActor = Depend
     assert_branch_access(actor, branch.id)
     tenant = await db.get(Tenant, actor.tenant_id)
     if not tenant or not tenant.license_plan_id or not tenant.license_plan_expires_at or (
-        tenant.license_plan_expires_at <= datetime.now(timezone.utc)
+        tenant.license_plan_expires_at <= business_now()
     ):
         raise HTTPException(403, "an active company pricing plan is required before POS terminals can be provisioned")
     limit = tenant.cash_point_limit
@@ -642,6 +653,8 @@ async def create_pos_sale(data: SaleCreate, actor: CurrentActor = Depends(curren
     products = (await db.scalars(select(Product).where(
         Product.id.in_([line.product_id for line in data.lines]), Product.tenant_id == actor.tenant_id))).all()
     prices = {item.id: item.selling_price for item in products}
+    if db.info.get("edge_replay", {}).get("product_prices"):
+        prices = {uuid.UUID(key): Decimal(value) for key, value in db.info["edge_replay"]["product_prices"].items()}
     if any(line.unit_price is not None and line.unit_price != prices.get(line.product_id)
            for line in data.lines):
         await authorize(db, actor, "sales.price_override", request=data.model_dump(mode="json"))
@@ -877,7 +890,7 @@ async def list_sales(branch_id: uuid.UUID | None = None, limit: int = 50,
                      db: AsyncSession = Depends(get_db)):
     await authorize(db, actor, "sales.create")
     limit = max(1, min(limit, 200))
-    today = datetime.now(timezone.utc).date()
+    today = business_now().date()
     from_date = from_date or today
     to_date = to_date or today
     if from_date > to_date:

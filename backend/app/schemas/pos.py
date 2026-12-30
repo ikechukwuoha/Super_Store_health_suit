@@ -40,11 +40,11 @@ class SaleCreate(BaseModel):
     cash_session_id: uuid.UUID
     lines: list[SaleLineCreate] = Field(min_length=1, max_length=500)
     payments: list[PaymentCreate] = Field(min_length=1, max_length=20)
-    discount: Decimal = Field(default=0, ge=0)
+    discount: Decimal = Field(default=Decimal("0"), ge=0)
     discount_reason: str | None = Field(default=None, max_length=240)
-    loyalty_points_to_redeem: Decimal = Field(default=0, ge=0)
+    loyalty_points_to_redeem: Decimal = Field(default=Decimal("0"), ge=0)
     price_override_reason: str | None = Field(default=None, max_length=240)
-    tax_rate: Decimal = Field(default=0, ge=0, le=100)
+    tax_rate: Decimal = Field(default=Decimal("0"), ge=0, le=100)
     receipt_number: str | None = None
     client_request_id: str | None = Field(default=None, min_length=8, max_length=80)
     held_sale_id: uuid.UUID | None = None

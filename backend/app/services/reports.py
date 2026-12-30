@@ -1,5 +1,6 @@
 """Read-only operational and financial reporting queries."""
 
+from app.core.operation_time import business_now, business_today
 import uuid
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
@@ -30,7 +31,7 @@ def _bounds(start: date | None, end: date | None,
 async def aged_ledger_report(db: AsyncSession, tenant_id: uuid.UUID,
                              as_of: date | None = None) -> dict[str, Any]:
     """Age open AP/AR documents using due date, with undated items explicitly shown."""
-    as_of = as_of or date.today()
+    as_of = as_of or business_today()
     result: dict[str, dict[str, Decimal]] = {
         "payables": {"current": Decimal("0"), "1_30": Decimal("0"), "31_60": Decimal("0"), "61_90": Decimal("0"), "90_plus": Decimal("0"), "undated": Decimal("0")},
         "receivables": {"current": Decimal("0"), "1_30": Decimal("0"), "31_60": Decimal("0"), "61_90": Decimal("0"), "90_plus": Decimal("0"), "undated": Decimal("0")},
@@ -276,7 +277,7 @@ async def purchasing_report(db: AsyncSession, tenant_id: uuid.UUID,
             *filters).group_by(PurchaseOrder.status))).all()
     stale = await db.scalar(select(func.count(PurchaseOrder.id)).where(
         PurchaseOrder.tenant_id == tenant_id, PurchaseOrder.status.in_(["draft", "approved"]),
-        PurchaseOrder.created_at < datetime.now(timezone.utc) - timedelta(days=2),
+        PurchaseOrder.created_at < business_now() - timedelta(days=2),
         PurchaseOrder.branch_id == branch_id if branch_id else True))
     return {"orders": [{"status": status, "count": int(count), "subtotal": str(amount or 0)}
                        for status, count, amount in rows], "stale_open_orders": int(stale or 0)}

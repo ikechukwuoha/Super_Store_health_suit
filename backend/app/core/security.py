@@ -117,14 +117,23 @@ async def current_actor(
     actor = await load_active_actor(
         db, user_id, tenant_id,
         allow_password_change=request.url.path == "/api/v1/auth/password",
+        allow_cloud_read=request.method in {"GET", "HEAD", "OPTIONS"},
     )
     set_audit_actor(user_id)
     return actor
 
 
+async def workspace_uses_hub(db: AsyncSession, tenant: Tenant) -> bool:
+    if tenant.operating_mode == "offline":
+        return True
+    from app.models.edge import StoreNode
+    return bool(await db.scalar(select(StoreNode.id).where(
+        StoreNode.tenant_id == tenant.id, StoreNode.active.is_(True)).limit(1)))
+
+
 async def load_active_actor(
     db: AsyncSession, user_id: uuid.UUID, tenant_id: uuid.UUID, *,
-    allow_password_change: bool = False,
+    allow_password_change: bool = False, allow_cloud_read: bool = False,
 ) -> CurrentActor:
     """Reload current identity and scope for both HTTP requests and queued work."""
     user = await db.get(User, user_id, populate_existing=True)
@@ -142,8 +151,8 @@ async def load_active_actor(
     # The cloud continues to receive edge replication and permits platform
     # super-admin support, but ordinary tenant sessions must not accidentally
     # bypass the selected local deployment by using the cloud URL directly.
-    if (not settings.edge_mode and tenant.operating_mode == "offline"
-            and not platform_privilege):
+    hub_owned = not settings.edge_mode and not platform_privilege and await workspace_uses_hub(db, tenant)
+    if hub_owned and not allow_cloud_read:
         raise HTTPException(status_code=404, detail="workspace is hosted on its local store node")
     if user.password_must_change and not allow_password_change:
         raise HTTPException(status_code=403, detail="password change required")
@@ -154,8 +163,15 @@ async def load_active_actor(
         ).limit(1)
     )
     membership_branch_ids = {uuid.UUID(str(item)) for item in (membership.branch_ids or [])}
-    return CurrentActor(user_id=user_id, tenant_id=tenant_id, role=membership.role,
-                        branch_ids={primary_branch_id} if primary_branch_id else membership_branch_ids,
+    effective_branches = {primary_branch_id} if primary_branch_id else membership_branch_ids
+    if settings.edge_mode:
+        from app.services.local_replication import allowed_local_branches
+        enrolled = {uuid.UUID(value) for value in allowed_local_branches()}
+        effective_branches = effective_branches & enrolled if effective_branches else enrolled
+        if not effective_branches:
+            raise HTTPException(403, "user has no assigned branch on this Hub")
+    actor = CurrentActor(user_id=user_id, tenant_id=tenant_id, role=membership.role,
+                        branch_ids=effective_branches,
                         attributes=user.attributes or {},
                         membership_attributes=membership.attributes or {},
                         platform_role=platform_role,
@@ -163,6 +179,11 @@ async def load_active_actor(
                         is_platform_administrator=platform_role in {
                             "platform_super_admin", "platform_admin",
                         })
+    if hub_owned:
+        from app.core.authorization import has_permission
+        if not await has_permission(db, actor, "reports.read"):
+            raise HTTPException(404, "workspace is hosted on its local store node")
+    return actor
 
 
 def require_roles(*roles: str) -> Callable:

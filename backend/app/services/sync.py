@@ -1,3 +1,4 @@
+from app.core.operation_time import business_now
 import base64
 import json
 import logging
@@ -80,12 +81,12 @@ async def register_device(db: AsyncSession, tenant_id: uuid.UUID, user_id: uuid.
             raise DeviceRegistrationError("this browser has been deactivated; contact an administrator")
         device.name = payload["name"]
         device.platform = payload.get("platform", device.platform)
-        device.last_seen_at = datetime.now(timezone.utc)
+        device.last_seen_at = business_now()
     else:
         device = SyncDevice(tenant_id=tenant_id, user_id=user_id,
                             device_id=payload["device_id"], name=payload["name"],
                             platform=payload.get("platform", "web"),
-                            last_seen_at=datetime.now(timezone.utc))
+                            last_seen_at=business_now())
         db.add(device)
     await db.flush()
     return device
@@ -123,7 +124,7 @@ async def schedule_retry(db: AsyncSession, record: SyncCommand, message: str) ->
     else:
         record.status = "retrying"
         record.dead_lettered = False
-        record.next_retry_at = datetime.now(timezone.utc) + timedelta(
+        record.next_retry_at = business_now() + timedelta(
             seconds=min(300, 2 ** record.attempts))
     return record.status, None, message
 

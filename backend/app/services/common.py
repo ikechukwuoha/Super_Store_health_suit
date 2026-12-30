@@ -1,3 +1,4 @@
+from app.core.operation_time import business_now, business_today
 import uuid
 from datetime import date, datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
@@ -21,16 +22,16 @@ def money(value: Any) -> Decimal:
 async def tenant_today(db: AsyncSession, tenant_id: uuid.UUID) -> date:
     """The company-local business date, mirroring the journal-insertion hook.
 
-    Server-local ``date.today()`` near midnight disagrees with the tenant's
+    Server-local ``business_today()`` near midnight disagrees with the tenant's
     timezone (L1 remediation); every default-dated posting uses this instead.
     """
     zone = await db.scalar(
         select(TenantSettings.timezone).where(TenantSettings.tenant_id == tenant_id)
     )
     try:
-        return datetime.now(ZoneInfo(zone or "UTC")).date()
+        return business_now().astimezone(ZoneInfo(zone or "UTC")).date()
     except (ZoneInfoNotFoundError, ValueError):
-        return datetime.now(timezone.utc).date()
+        return business_now().date()
 
 
 async def account(db: AsyncSession, tenant_id: uuid.UUID, code: str, name: str, kind: str,

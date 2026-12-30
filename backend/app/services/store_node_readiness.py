@@ -1,5 +1,6 @@
 """Deterministic, auditable readiness rules for offline store nodes."""
 
+from app.core.operation_time import business_now
 from datetime import datetime, timedelta, timezone
 
 from app.models.edge import StoreNode
@@ -17,7 +18,7 @@ def utc(value: datetime | None) -> datetime | None:
 
 def offline_node_readiness(node: StoreNode, now: datetime | None = None) -> dict:
     """Return the first unmet release requirement and every evidence flag."""
-    now = now or datetime.now(timezone.utc)
+    now = now or business_now()
     health = node.health or {}
     last_seen = utc(node.last_seen_at)
     last_backup = utc(node.last_backup_at)

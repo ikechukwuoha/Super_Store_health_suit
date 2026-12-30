@@ -1,3 +1,4 @@
+from app.core.operation_time import business_now
 import uuid
 from datetime import datetime, timezone
 
@@ -200,7 +201,7 @@ async def edit_customer_follow_up(customer_id: uuid.UUID, follow_up_id: uuid.UUI
     if not task: raise HTTPException(404, "customer follow-up not found")
     values = data.model_dump(exclude_unset=True)
     for key, value in values.items(): setattr(task, key, value)
-    if values.get("status") == "completed": task.completed_at = datetime.now(timezone.utc)
+    if values.get("status") == "completed": task.completed_at = business_now()
     await db.commit()
     return {"id": str(task.id), "title": task.title, "status": task.status, "due_date": task.due_date.isoformat() if task.due_date else None}
 

@@ -35,6 +35,8 @@ class Settings(BaseSettings):
     edge_agent_interval_seconds: float = 30.0
     edge_backup_directory: str = "./backups/store-node"
     edge_backup_interval_seconds: float = 86400.0
+    edge_local_backup_interval_seconds: float = 1800.0
+    edge_local_backup_keep_count: int = 12
     edge_backup_pg_dump_path: str = "pg_dump"
     edge_backup_s3_bucket: str = ""
     edge_backup_s3_region: str = ""
@@ -43,6 +45,8 @@ class Settings(BaseSettings):
     edge_backup_s3_secret_access_key: str = ""
     edge_backup_s3_prefix: str = "store-node-backups"
     edge_backup_upload_url_ttl_seconds: int = 900
+    edge_backup_storage_path: str = "./backups/store-node-cloud"
+    edge_backup_max_bytes: int = 10 * 1024 * 1024 * 1024
     edge_update_directory: str = "./updates/store-node"
     store_app_version: str = "0.1.0"
     login_max_attempts: int = 5

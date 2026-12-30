@@ -1,5 +1,6 @@
 """Nigerian payroll, statutory remittance, and employee-loan posting service."""
 
+from app.core.operation_time import business_now
 import calendar
 import uuid
 from datetime import date, datetime, timedelta, timezone
@@ -72,7 +73,7 @@ async def _new_journal(db: AsyncSession, tenant_id: uuid.UUID, *, reference_type
     journal = JournalEntry(
         tenant_id=tenant_id, reference_type=reference_type, reference_id=reference_id,
         description=description, entry_date=entry_date, posted=True,
-        posted_at=datetime.now(timezone.utc), approval_status="approved",
+        posted_at=business_now(), approval_status="approved",
         created_by_user_id=created_by_user_id, approved_by=created_by_user_id, period_id=period.id,
     )
     db.add(journal)

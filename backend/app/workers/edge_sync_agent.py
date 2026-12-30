@@ -1,7 +1,7 @@
 """Store-node process for cloud health and replication exchange.
 
-The worker reads the local transactional outbox and delivers one command at a
-time to the authenticated cloud edge API. It does not use database replication.
+The worker drains the local transactional outbox in ordered, bounded batches.
+It does not use database replication.
 """
 
 import argparse
@@ -13,13 +13,14 @@ import logging
 import os
 import shutil
 import subprocess
+import uuid
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
 from app.core.config import settings
 from app.db.session import SessionLocal
@@ -120,9 +121,72 @@ async def next_local_message() -> tuple[LocalReplicationOutbox | None, int]:
     async with SessionLocal() as db:
         state = await db.get(LocalReplicationState, "default")
         message = await db.scalar(select(LocalReplicationOutbox).where(
-            LocalReplicationOutbox.status.in_(["pending", "retrying"])).order_by(
+            LocalReplicationOutbox.status != "acknowledged").order_by(
                 LocalReplicationOutbox.origin_sequence).limit(1))
+        if message and message.status not in {"pending", "retrying"}:
+            # A failed dependency must be resolved before any later operation.
+            message = None
         return message, state.last_remote_sequence if state else 0
+
+
+async def next_local_batch(through_sequence: int | None = None) -> tuple[list, int]:
+    async with SessionLocal() as db:
+        state = await db.get(LocalReplicationState, "default")
+        query = select(LocalReplicationOutbox).where(LocalReplicationOutbox.status != "acknowledged")
+        if through_sequence is not None:
+            query = query.where(LocalReplicationOutbox.origin_sequence <= through_sequence)
+        rows = (await db.scalars(query.order_by(LocalReplicationOutbox.origin_sequence).limit(40))).all()
+        batch, size = [], 0
+        for row in rows:
+            if row.status not in {"pending", "retrying"}:
+                break
+            encoded = len(json.dumps(row.payload).encode("utf-8"))
+            if batch and size + encoded > 2 * 1024 * 1024:
+                break
+            batch.append(row)
+            size += encoded
+        return batch, state.last_remote_sequence if state else 0
+
+
+async def drain_local_queue(through_sequence: int | None = None) -> bool:
+    """Stop on the first unresolved operation; never skip its dependencies."""
+    checked_protocol = False
+    for _ in range(25):
+        batch, cursor = await next_local_batch(through_sequence)
+        if any(row.command_type == "store.operation" for row in batch) and not checked_protocol:
+            capabilities = await asyncio.to_thread(get_json, "/api/v1/edge/status")
+            if "store.operation.v1" not in capabilities.get("capabilities", []):
+                raise ValueError("Update the server backend before synchronizing this Hub's new offline operations.")
+            checked_protocol = True
+        messages = [{
+            "message_id": row.message_id, "origin_sequence": row.origin_sequence,
+            "message_type": row.command_type,
+            "payload": {"command": row.payload, "actor_user_id": str(row.actor_user_id),
+                        "branch_ids": row.branch_ids},
+            "occurred_at": row.created_at.isoformat(),
+        } for row in batch]
+        exchange = await asyncio.to_thread(post_json, "/api/v1/edge/sync/exchange", {
+            "last_remote_sequence": cursor, "messages": messages,
+        })
+        outcomes = {item["message_id"]: item for item in exchange["accepted"]}
+        progress = True
+        for row in batch:
+            result = outcomes.get(row.message_id)
+            if not result:
+                progress = False
+                break
+            await mark_exchange_result(row.message_id, result)
+            if result.get("status") not in {"accepted", "duplicate"}:
+                progress = False
+                break
+        await apply_remote_messages(exchange.get("remote_messages", []))
+        if not batch or not progress:
+            break
+    async with SessionLocal() as db:
+        query = select(LocalReplicationOutbox.id).where(LocalReplicationOutbox.status != "acknowledged")
+        if through_sequence is not None:
+            query = query.where(LocalReplicationOutbox.origin_sequence <= through_sequence)
+        return await db.scalar(query.limit(1)) is None
 
 
 async def pending_metrics() -> tuple[int, int | None]:
@@ -141,7 +205,7 @@ async def failed_metrics() -> int:
     """Dead-lettered commands the shop manager must review on the node."""
     async with SessionLocal() as db:
         failed = await db.scalar(select(func.count(LocalReplicationOutbox.id)).where(
-            LocalReplicationOutbox.status == "failed"))
+            LocalReplicationOutbox.status.in_(["failed", "conflict"])))
         return int(failed or 0)
 
 
@@ -186,12 +250,12 @@ async def record_backup_status(sequence: int | None, error: str | None = None) -
 
 def backup_file_path(tenant_id: str, sequence: int) -> Path:
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    directory = Path(settings.edge_backup_directory)
-    directory.mkdir(parents=True, exist_ok=True)
-    return directory / f"{tenant_id}_{settings.edge_node_id}_seq{sequence}_{timestamp}.dump"
+    from app.services.backup_files import private_backup_directory
+    directory = private_backup_directory(settings.edge_backup_directory)
+    return directory / f"{tenant_id}_{settings.edge_node_id}_seq{sequence}_{timestamp}_{uuid.uuid4().hex[:8]}.dump"
 
 
-def create_postgres_backup(destination: Path) -> None:
+def create_postgres_backup(destination: Path, snapshot: str | None = None) -> None:
     parsed = urlsplit(settings.database_url.replace("postgresql+asyncpg", "postgresql"))
     if not parsed.hostname or not parsed.path.strip("/"):
         raise ValueError("DATABASE_URL must identify the store-local PostgreSQL database")
@@ -201,6 +265,8 @@ def create_postgres_backup(destination: Path) -> None:
         "--username", unquote(parsed.username or ""), "--file", str(destination),
         unquote(parsed.path.strip("/")),
     ]
+    if snapshot:
+        command.insert(1, "--snapshot=" + snapshot)
     environment = {**os.environ, "PGPASSWORD": unquote(parsed.password or "")}
     subprocess.run(command, env=environment, check=True, capture_output=True, text=True)
 
@@ -211,6 +277,54 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def local_backup_metadata() -> dict:
+    from app.services.backup_files import private_backup_directory
+    path = private_backup_directory(settings.edge_backup_directory) / "latest-local.json"
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+async def create_local_backup_if_due(force=False) -> dict:
+    """Export a consistent checkpoint without requiring internet or cloud ACKs."""
+    previous = await asyncio.to_thread(local_backup_metadata)
+    completed = previous.get("completed_at")
+    if not force and completed:
+        age = (datetime.now(timezone.utc) - datetime.fromisoformat(completed)).total_seconds()
+        if age < settings.edge_local_backup_interval_seconds:
+            return previous
+    async with SessionLocal() as db:
+        if db.get_bind().dialect.name != "postgresql":
+            return {}
+        await db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+        await db.execute(text("SET TRANSACTION READ ONLY"))
+        tenant_id = await db.scalar(select(Tenant.id).limit(1))
+        if tenant_id is None:
+            return {}
+        sequence = await db.scalar(select(LocalReplicationState.next_origin_sequence).where(LocalReplicationState.key == "default")) or 0
+        exported = await db.scalar(text("SELECT pg_export_snapshot()"))
+        path = backup_file_path(str(tenant_id), sequence)
+        try:
+            await asyncio.to_thread(create_postgres_backup, path, exported)
+            checksum = await asyncio.to_thread(sha256_file, path)
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+    metadata = {"file": path.name, "sequence": sequence, "sha256": checksum,
+                "size_bytes": path.stat().st_size, "completed_at": datetime.now(timezone.utc).isoformat()}
+    pending = path.parent / "latest-local.tmp"
+    pending.write_text(json.dumps(metadata), encoding="utf-8")
+    pending.replace(path.parent / "latest-local.json")
+    prefix = f"{tenant_id}_{settings.edge_node_id}_seq"
+    archives = sorted(path.parent.glob(prefix + "*.dump"), key=lambda item: item.stat().st_mtime, reverse=True)
+    for old in archives[max(2, settings.edge_local_backup_keep_count):]:
+        if old.resolve().is_relative_to(path.parent.resolve()):
+            old.unlink()
+    return metadata
 
 
 def put_file(upload_url: str, path: Path, headers: dict[str, str]) -> None:
@@ -246,15 +360,37 @@ async def maybe_upload_backup() -> None:
     if not candidate:
         return
     tenant_id, sequence = candidate
-    path = backup_file_path(tenant_id, sequence)
+    from app.services.backup_files import private_backup_directory
+    directory = private_backup_directory(settings.edge_backup_directory)
+    attempt_file = directory / "last-upload-attempt.json"
     try:
-        await asyncio.to_thread(create_postgres_backup, path)
-        sha256 = await asyncio.to_thread(sha256_file, path)
+        attempted = datetime.fromisoformat(json.loads(attempt_file.read_text())["at"])
+        if (datetime.now(timezone.utc) - attempted).total_seconds() < 300:
+            return
+    except (OSError, ValueError, KeyError):
+        pass
+    attempt_file.write_text(json.dumps({"at": datetime.now(timezone.utc).isoformat()}), encoding="utf-8")
+    try:
+        local = await create_local_backup_if_due(force=True)
+        if not local:
+            return
+        path = directory / local["file"]
+        sequence, sha256 = local["sequence"], local["sha256"]
+        # Sales may commit while pg_dump is running. Upload only after every
+        # operation visible in this particular snapshot has been acknowledged.
+        if not await drain_local_queue(through_sequence=sequence):
+            return
         upload = await asyncio.to_thread(post_json, "/api/v1/edge/backups/upload-url", {
             "sha256": sha256, "size_bytes": path.stat().st_size,
             "outbox_through_sequence": sequence,
         })
-        await asyncio.to_thread(put_file, upload["upload_url"], path,
+        if upload.get("provider") == "local":
+            if upload.get("upload_path") != "/api/v1/edge/backups/local-upload":
+                raise ValueError("unsupported local backup upload endpoint")
+            upload_url = settings.edge_cloud_url.rstrip("/") + upload["upload_path"]
+        else:
+            upload_url = upload["upload_url"]
+        await asyncio.to_thread(put_file, upload_url, path,
                                 upload.get("required_headers") or {})
         await asyncio.to_thread(post_json, "/api/v1/edge/backups", {
             "object_key": upload["object_key"], "sha256": sha256,
@@ -283,9 +419,7 @@ async def mark_exchange_result(message_id: str, result: dict) -> None:
         elif status == "conflict":
             record.status, record.last_error = "conflict", str(result.get("error") or "cloud rejected command")
         elif record.attempts >= MAX_SEND_ATTEMPTS:
-            # Dead-letter a poison command so it cannot block the queue
-            # head forever. The shop manager can requeue it from the local
-            # sync tools once the cause is fixed (fixed schema, permissions).
+            # Stop here for an explicit retry; dependent operations stay queued.
             record.status, record.last_error = "failed", str(result.get("error") or "unexpected sync result")
         else:
             record.status, record.last_error = "retrying", str(result.get("error") or "unexpected sync result")
@@ -310,6 +444,12 @@ async def apply_remote_messages(messages: list[dict]) -> None:
     """Apply cloud-to-node messages in sequence after their data fetch succeeds."""
     for message in messages:
         if message.get("message_type") == "reference.refresh":
+            async with SessionLocal() as db:
+                incomplete = await db.scalar(select(LocalReplicationOutbox.id).where(
+                    LocalReplicationOutbox.status != "acknowledged").limit(1))
+                if incomplete:
+                    # Do not advance the remote cursor past a deferred refresh.
+                    return
             snapshot = await asyncio.to_thread(get_json, "/api/v1/edge/bootstrap")
             async with SessionLocal() as db:
                 await refresh_reference_data(db, snapshot)
@@ -390,10 +530,27 @@ async def bootstrap_complete() -> bool:
         return bool(await db.scalar(select(Tenant.id).limit(1)))
 
 
-async def run_once() -> None:
+async def run_local_maintenance() -> None:
+    """Store jobs continue even when the following cloud request cannot run."""
+    from app.services.pos import close_due_cash_sessions
+    from app.services.store import expire_loyalty_points_once
+    async with SessionLocal() as db:
+        await close_due_cash_sessions(db)
+        await db.commit()
+    async with SessionLocal() as db:
+        await expire_loyalty_points_once(db)
+
+
+async def _run_once() -> None:
     if not configured():
         raise RuntimeError("EDGE_CLOUD_URL, EDGE_NODE_ID, and EDGE_NODE_SECRET must be configured")
     await bootstrap_if_needed()
+    await run_local_maintenance()
+    try:
+        await create_local_backup_if_due()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        logger.exception("local backup could not be created")
+        await record_backup_status(None, "The local database backup could not be created. Check disk space, permissions and pg_dump.")
     await acknowledge_applied_release_if_running()
     disk = shutil.disk_usage("/")
     healthy = await database_ready()
@@ -406,25 +563,28 @@ async def run_once() -> None:
         "oldest_pending_seconds": oldest_pending_seconds,
     }
     await asyncio.to_thread(post_json, "/api/v1/edge/heartbeat", report)
-    message, last_remote_sequence = await next_local_message()
-    messages = [] if not message else [{
-        "message_id": message.message_id, "origin_sequence": message.origin_sequence,
-        "message_type": message.command_type,
-        "payload": {"command": message.payload, "actor_user_id": str(message.actor_user_id),
-                    "branch_ids": message.branch_ids},
-        "occurred_at": message.created_at.isoformat(),
-    }]
-    exchange = await asyncio.to_thread(post_json, "/api/v1/edge/sync/exchange", {
-        "last_remote_sequence": last_remote_sequence, "messages": messages,
-    })
-    if message:
-        result = next((item for item in exchange["accepted"] if item["message_id"] == message.message_id), None)
-        if result:
-            await mark_exchange_result(message.message_id, result)
-    if exchange["remote_messages"]:
-        await apply_remote_messages(exchange["remote_messages"])
+    await drain_local_queue()
     await record_cloud_status()
     await maybe_upload_backup()
+
+
+_process_lock = asyncio.Lock()
+
+
+async def run_once() -> None:
+    if _process_lock.locked():
+        return
+    async with _process_lock:
+        async with SessionLocal() as lease:
+            postgres = lease.get_bind().dialect.name == "postgresql"
+            locked = not postgres or await lease.scalar(text("SELECT pg_try_advisory_lock(173024, 2)"))
+            if not locked:
+                return
+            try:
+                await _run_once()
+            finally:
+                if postgres:
+                    await lease.execute(text("SELECT pg_advisory_unlock(173024, 2)"))
 
 
 async def run_forever() -> None:

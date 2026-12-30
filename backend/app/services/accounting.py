@@ -1,3 +1,4 @@
+from app.core.operation_time import business_now
 import uuid
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -236,7 +237,7 @@ async def approve_journal(
     entry.approval_status = "approved"
     entry.approved_by = approver_id
     entry.posted = True
-    entry.posted_at = datetime.now(timezone.utc)
+    entry.posted_at = business_now()
     return entry
 
 
@@ -287,7 +288,7 @@ async def close_fiscal_period(
         raise ValueError("review empty or unbalanced journals before closing this fiscal period")
     period.status, period.closed_at, period.closed_by_user_id = (
         "closed",
-        datetime.now(timezone.utc),
+        business_now(),
         closed_by_user_id,
     )
     return period
@@ -332,7 +333,7 @@ async def reverse_journal(
         description=f"Reversal of {entry.description}"[:240],
         entry_date=reversal_date,
         posted=True,
-        posted_at=datetime.now(timezone.utc),
+        posted_at=business_now(),
         approval_status="approved",
         created_by_user_id=user_id,
         approved_by=user_id,
@@ -552,7 +553,7 @@ async def settle_payable(
         description=f"Payable {document.reference}: {payload['reference']}",
         entry_date=paid_on,
         posted=True,
-        posted_at=datetime.now(timezone.utc),
+        posted_at=business_now(),
         approval_status="approved",
         created_by_user_id=user_id,
         approved_by=user_id,
@@ -649,7 +650,7 @@ async def settle_receivable(
         description=f"Receivable {document.reference}: {payload['reference']}",
         entry_date=settled_on,
         posted=True,
-        posted_at=datetime.now(timezone.utc),
+        posted_at=business_now(),
         approval_status="approved",
         created_by_user_id=user_id,
         approved_by=user_id,

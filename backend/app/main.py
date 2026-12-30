@@ -50,7 +50,8 @@ async def lifespan(_: FastAPI):
     # Permissions and built-in role policies are safe to seed idempotently at startup.
     from app.db.session import SessionLocal
     async with SessionLocal() as session:
-        await seed_global_roles(session)
+        if not settings.edge_mode:
+            await seed_global_roles(session)
         tenant_ids = (await session.scalars(select(Tenant.id))).all()
         for tenant_id in tenant_ids:
             await create_default_roles(session, tenant_id)
@@ -85,8 +86,21 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         return response
 
 
+class StoreNodeBoundaryMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next):
+        path = request.url.path.rstrip("/")
+        if settings.edge_mode and request.method in {"POST", "PUT", "PATCH", "DELETE"} and (
+            path in {"/api/v1/auth/signup", "/api/v1/auth/companies", "/api/v1/catalog/tenants"}
+            or path.startswith(("/api/v1/platform/", "/api/v1/billing/"))
+        ):
+            from fastapi.responses import JSONResponse
+            return JSONResponse(status_code=409, content={"detail": "Company provisioning and subscription payments are managed on the server. Store work remains available on this Hub."})
+        return await call_next(request)
+
+
 app.add_middleware(RequestContextMiddleware)
 app.add_middleware(SecurityHeadersMiddleware)
+app.add_middleware(StoreNodeBoundaryMiddleware)
 app.add_middleware(MetricsMiddleware)
 app.add_middleware(RateLimitMiddleware)
 cors_origins = [item.strip() for item in settings.cors_origins.split(",") if item.strip()]
@@ -138,7 +152,7 @@ async def readiness(db=Depends(get_db)):
     # A process-local fallback is useful for development, but it must not make
     # a production readiness probe look healthy when the shared dependency is
     # unreachable.
-    if settings.environment.lower() == "production" and settings.redis_url:
+    if settings.environment.lower() == "production" and settings.redis_url and not settings.edge_mode:
         try:
             from redis.asyncio import Redis
             redis = Redis.from_url(settings.redis_url, decode_responses=True)
